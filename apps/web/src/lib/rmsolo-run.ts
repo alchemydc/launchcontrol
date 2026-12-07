@@ -105,7 +105,10 @@ export function acquireIngestLock(slug: string): (() => void) | null {
 export type RmsoloRunCounts = {
   /** New or updated events written this run. */
   ingested: number;
-  /** Events whose slug already existed with the same sha (ingestRmsoloEvent "unchanged"). */
+  /**
+   * Events whose slug already existed with the same sha, or that were kept as
+   * stored because their Index PDF couldn't be fetched (ingestRmsoloEvent "unchanged").
+   */
   unchanged: number;
   /** Skipped before ingest: sha already present for this league, no Full PDF, or Pro Solo. */
   skipped: number;
@@ -156,6 +159,9 @@ function extractPdfBufferText(pdf: Buffer): string {
  * `opts.indexPdf` is the same event's Index PDF: it supplies the real class of
  * every run-group (M/N/S/P/X) entry. An Index PDF that yields no rows is
  * ignored with a warning rather than failing the event.
+ * `opts.indexPdfUnavailable` says the event lists an Index PDF that couldn't be
+ * fetched: an event already stored is then left as it is (see
+ * RmsoloIngestInput.indexPdfUnavailable).
  *
  * Exported so the CLI's `--file` single-PDF path shares this exact code.
  */
@@ -166,7 +172,7 @@ export async function ingestBuffer(
   name: string | undefined,
   leagueSlug: string | undefined,
   client: PrismaClient = defaultClient,
-  opts: { actor?: IngestActor; seasonSlug?: string; indexPdf?: Buffer } = {},
+  opts: { actor?: IngestActor; seasonSlug?: string; indexPdf?: Buffer; indexPdfUnavailable?: boolean } = {},
 ): Promise<IngestSummary | null> {
   const actor = opts.actor ?? CLI_ACTOR;
   const sha256 = rmsoloSourceSha256(pdf, opts.indexPdf);
@@ -195,7 +201,16 @@ export async function ingestBuffer(
     }
   }
   const result = await ingestRmsoloEvent(
-    { parsed, sha256, date, name, leagueSlug, seasonSlug: opts.seasonSlug, indexRows },
+    {
+      parsed,
+      sha256,
+      date,
+      name,
+      leagueSlug,
+      seasonSlug: opts.seasonSlug,
+      indexRows,
+      indexPdfUnavailable: opts.indexPdfUnavailable,
+    },
     client,
   );
   console.log(JSON.stringify(result, null, 2));
@@ -267,15 +282,22 @@ export async function runRmsoloIngest({
       // fetchRmsoloPdf enforces the allowlisted-host/no-redirect/timeout/
       // size-cap/%PDF-signature guards — the URL comes from scraped HTML.
       const pdf = await fetchRmsoloPdf(ev.pdfUrls.full);
-      // The Index PDF carries the real class of every run-group entry. Missing
-      // or unfetchable, the event still ingests (classes guessed from factors).
+      // The Index PDF carries the real class of every run-group entry. Without
+      // one the event still ingests (classes guessed from factors). If the
+      // event lists one that can't be fetched, a new event ingests with
+      // guesses but a stored one is kept until a later scrape gets it.
       let indexPdf: Buffer | undefined;
+      let indexPdfUnavailable = false;
       if (ev.pdfUrls.index) {
         try {
           await sleep(POLITE_DELAY_MS);
           indexPdf = await fetchRmsoloPdf(ev.pdfUrls.index);
         } catch (e) {
-          console.warn(`[warn] event #${ev.eventNumber} (${ev.date}) — Index PDF unavailable, run-group classes will be guessed:`, e);
+          indexPdfUnavailable = true;
+          console.warn(
+            `[warn] event #${ev.eventNumber} (${ev.date}) — Index PDF unavailable; a new event ingests with guessed run-group classes, a stored one is kept as is:`,
+            e,
+          );
         }
       }
       const result = await ingestBuffer(
@@ -285,7 +307,7 @@ export async function runRmsoloIngest({
         undefined,
         leagueSlug,
         client,
-        { actor, seasonSlug, indexPdf },
+        { actor, seasonSlug, indexPdf, indexPdfUnavailable },
       );
       if (result == null) counts.skipped += 1;
       else if (result.status === "ingested") counts.ingested += 1;

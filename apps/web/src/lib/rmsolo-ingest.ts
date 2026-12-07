@@ -43,6 +43,15 @@ export type RmsoloIngestInput = {
    * Optional: without it, run-group classes are guessed from the factor.
    */
   indexRows?: RmsoloIndexRow[];
+  /**
+   * The event lists an Index PDF that couldn't be fetched this time. A
+   * first-time import still goes ahead with guessed run-group classes, but an
+   * event already stored is left as it is: its hash covered the Index PDF, so
+   * a Full-only hash never matches, and re-ingesting would replace the classes
+   * the Index PDF supplied with guesses. The next scrape that gets the Index
+   * PDF compares hashes as usual.
+   */
+  indexPdfUnavailable?: boolean;
 };
 
 // Run-group section headings (M/N/S/P/X) are single letters; real classes are >=2 chars.
@@ -198,6 +207,10 @@ export async function ingestRmsoloEvent(
   // never carried, which would otherwise score at 1.0.
   const indexFactorCounts = new Map<string, Map<number, number>>();
   for (const row of input.indexRows ?? []) {
+    // A row that prints only a run-group code (Pronto-era "X") doesn't say
+    // which class its factor belongs to; pooling those under "X" would hand an
+    // unresolved X entry some other driver's factor instead of the 1.0 fallback.
+    if (isRunGroupCode(row.baseClass)) continue;
     const counts = indexFactorCounts.get(row.baseClass) ?? new Map<number, number>();
     counts.set(row.factor, (counts.get(row.factor) ?? 0) + 1);
     indexFactorCounts.set(row.baseClass, counts);
@@ -245,7 +258,15 @@ export async function ingestRmsoloEvent(
 
     const existing = await tx.event.findUnique({ where: { seasonId_slug: { seasonId, slug } } });
 
-    if (existing && existing.sourceSha256 === sha256) {
+    const keepForMissingIndex =
+      existing != null && existing.sourceSha256 !== sha256 && input.indexPdfUnavailable === true;
+    if (keepForMissingIndex) {
+      console.warn(
+        `[rmsolo-ingest] ${existing.slug}: Index PDF unavailable, keeping the stored event ` +
+          `(it will be re-checked when the Index PDF can be fetched)`,
+      );
+    }
+    if (existing && (existing.sourceSha256 === sha256 || keepForMissingIndex)) {
       const entries = await tx.entry.count({ where: { eventId: existing.id } });
       const runs = await tx.run.count({ where: { entry: { eventId: existing.id } } });
       const distinctDrivers = await tx.entry.findMany({
@@ -262,7 +283,7 @@ export async function ingestRmsoloEvent(
           entries,
           runs,
         },
-        sourceSha256: sha256,
+        sourceSha256: existing.sourceSha256 ?? sha256,
       };
     }
 

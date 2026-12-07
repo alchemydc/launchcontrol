@@ -533,3 +533,102 @@ describe("run-group class from the event's Index PDF", () => {
     expect(entry.paxClass.code).toBe("AST");
   });
 });
+
+describe("Index PDF rows that print only a run-group code", () => {
+  // Pronto-era Index PDFs can print a bare "X" in the class column. Those rows
+  // say nothing about which class a factor belongs to, so their factors must not
+  // back the "X" code itself: an X entry that neither the Index PDF nor the
+  // factor guess resolves keeps the bare-heading fallback (1.0), never some
+  // other driver's factor.
+  const event: ParsedRmsoloEvent = {
+    title: "2019 RMSolo#4",
+    classCodes: ["AS", "X"],
+    entries: [
+      ...["21", "22", "23", "24"].map((carNumber, i): ParsedEntry => ({
+        classCode: "AS", position: i + 1, trophy: false, carNumber, altCarNumber: null,
+        firstName: "Plain", lastName: `Racer${carNumber}`, carDescription: null, hometown: null,
+        bestSeconds: 44 + i,
+        runs: [{ seconds: 44 + i, cones: 0, disposition: "CLEAN" }],
+      })),
+      {
+        // Printed Best / raw = 0.5: no class in the table is anywhere near it,
+        // so the factor guess fails too.
+        classCode: "X", position: 1, trophy: false, carNumber: "7", altCarNumber: null,
+        firstName: "Pat", lastName: "Unresolved", carDescription: null, hometown: null,
+        bestSeconds: 25,
+        runs: [{ seconds: 50, cones: 0, disposition: "CLEAN" }],
+      },
+    ],
+  };
+  const indexRows: RmsoloIndexRow[] = [
+    { name: "pat unresolved", carNumber: "7", classCode: "X", group: null, baseClass: "X", factor: 0.85 },
+    { name: "other driver", carNumber: "8", classCode: "X", group: null, baseClass: "X", factor: 0.85 },
+  ];
+
+  it("keeps the 1.0 fallback for an unresolved run-group entry", async () => {
+    await ingestRmsoloEvent({ parsed: event, sha256: "barex1", date: "2019-06-02", indexRows }, prisma);
+    const entry = await prisma.entry.findFirstOrThrow({
+      where: { carNumber: "7", event: { slug: "2019-06-02-2019-rmsolo-4" } },
+      include: { paxClass: true },
+    });
+    expect(entry.paxClass.code).toBe("X");
+    expect(Number(entry.paxIndexApplied)).toBe(1);
+  });
+});
+
+describe("Index PDF unavailable on a later scrape", () => {
+  // The first scrape ingested Full + Index (run-group classes taken from the
+  // Index PDF). On a later scrape the Index download fails, so the source hash
+  // falls back to the Full PDF alone and no longer matches. Re-ingesting then
+  // would replace the corrected classes with guesses; the existing event must
+  // be kept as it is until a scrape gets the Index PDF again.
+  const xEntry: ParsedEntry = {
+    classCode: "X", position: 1, trophy: false, carNumber: "82", altCarNumber: null,
+    firstName: "Riley", lastName: "Keepme", carDescription: null, hometown: null,
+    bestSeconds: Number((45.806 * 0.836).toFixed(3)),
+    runs: [{ seconds: 45.806, cones: 0, disposition: "CLEAN" }],
+  };
+  const plain = ["31", "32", "33", "34"].map((carNumber, i): ParsedEntry => ({
+    classCode: "AS", position: i + 1, trophy: false, carNumber, altCarNumber: null,
+    firstName: "Plain", lastName: `Keeper${carNumber}`, carDescription: null, hometown: null,
+    bestSeconds: 44 + i,
+    runs: [{ seconds: 44 + i, cones: 0, disposition: "CLEAN" }],
+  }));
+  const indexRows: RmsoloIndexRow[] = [
+    { name: "riley keepme", carNumber: "82", classCode: "X/SST", group: "X", baseClass: "SST", factor: 0.836 },
+  ];
+  const paxCodeOf = async (slug: string) =>
+    (
+      await prisma.entry.findFirstOrThrow({
+        where: { carNumber: "82", event: { slug } },
+        include: { paxClass: true },
+      })
+    ).paxClass.code;
+
+  it("keeps an event already ingested with its Index PDF", async () => {
+    const event: ParsedRmsoloEvent = { title: "2024 RMSolo#5", classCodes: ["AS", "X"], entries: [...plain, xEntry] };
+    const slug = "2024-06-09-2024-rmsolo-5";
+    await ingestRmsoloEvent({ parsed: event, sha256: "full+index", date: "2024-06-09", indexRows }, prisma);
+    expect(await paxCodeOf(slug)).toBe("SST");
+
+    const again = await ingestRmsoloEvent(
+      { parsed: event, sha256: "full-only", date: "2024-06-09", indexPdfUnavailable: true },
+      prisma,
+    );
+    expect(again.status).toBe("unchanged");
+    expect(again.sourceSha256).toBe("full+index");
+    expect(await paxCodeOf(slug)).toBe("SST"); // not the factor guess (AST)
+    const stored = await prisma.event.findFirstOrThrow({ where: { slug } });
+    expect(stored.sourceSha256).toBe("full+index"); // so the next scrape with the Index PDF still matches
+  });
+
+  it("still imports an event seen for the first time, with guessed classes", async () => {
+    const event: ParsedRmsoloEvent = { title: "2024 RMSolo#6", classCodes: ["AS", "X"], entries: [...plain, xEntry] };
+    const result = await ingestRmsoloEvent(
+      { parsed: event, sha256: "first-full-only", date: "2024-06-23", indexPdfUnavailable: true },
+      prisma,
+    );
+    expect(result.status).toBe("ingested");
+    expect(await paxCodeOf("2024-06-23-2024-rmsolo-6")).toBe("AST");
+  });
+});
